@@ -18,24 +18,30 @@ git clone https://github.com/BIGMOS/gmail-manager.git
 cd gmail-manager
 ```
 
-**3. Run the setup wizard:**
-```
-python setup_wizard.py
-```
-
-The wizard will:
-- Install all required packages automatically
-- Walk you through creating free Google API credentials (takes ~5 min)
-- Ask how you want your email managed (plain-English questions, no coding)
-- Connect to your Gmail account via Google's login page
-- Save your settings to `config.json`
-
-**4. Start the manager:**
+**3. Run the main script — it handles everything automatically:**
 ```
 python gmail_manager.py
 ```
 
-That's it. The manager checks your inbox on the interval you chose and handles everything automatically.
+On first run it detects that setup hasn't been done and launches the setup wizard automatically. The wizard will:
+- Install all required packages (no manual `pip install` needed)
+- Open Google Cloud Console in your browser with step-by-step instructions
+- Auto-detect your credentials file if it's in your Downloads folder
+- Ask how you want your email managed (plain-English questions, no coding)
+- Connect to your Gmail account via Google's login page
+- Optionally register Gmail Manager to start automatically at Windows login
+
+After setup, the manager runs and checks your inbox on the interval you chose.
+
+**To re-run setup at any time:**
+```
+python gmail_manager.py --setup
+```
+
+**To register as a Windows startup task:**
+```
+python gmail_manager.py --install
+```
 
 ## What gets removed
 
@@ -77,16 +83,26 @@ Key settings:
 }
 ```
 
+## Automation features
+
+- **Self-bootstrapping** — `gmail_manager.py` installs missing packages and launches setup automatically on first run. No manual steps.
+- **Config hot-reload** — edit `config.json` while the manager is running and changes take effect on the next cycle. No restart needed.
+- **Auto-reconnect** — expired tokens are refreshed automatically. If a refresh fails, a new browser login is triggered without crashing.
+- **Exponential backoff** — transient errors and rate limits are retried automatically with increasing delays.
+- **Windows auto-start** — optionally registers as a Task Scheduler startup task so it runs at every login with no terminal window.
+- **Error recovery** — unexpected errors in a cycle are logged and skipped; the manager keeps running.
+
 ## Files
 
 | File | Description |
 |---|---|
-| `setup_wizard.py` | One-time interactive setup |
-| `gmail_manager.py` | Main script — run this daily |
-| `config.json` | Your settings (created by setup) |
-| `requirements.txt` | Python package dependencies |
-| `credentials.json` | Your Google API credentials (you provide) |
+| `gmail_manager.py` | Main script — the only file you need to run |
+| `setup_wizard.py` | Setup wizard (auto-launched on first run, or via `--setup`) |
+| `config.json` | Your settings (created by setup, hot-reloaded on change) |
+| `requirements.txt` | Python package dependencies (auto-installed) |
+| `credentials.json` | Your Google API credentials (you provide during setup) |
 | `token.json` | Saved Gmail login token (created automatically) |
+| `start_hidden.vbs` | Windows launcher that runs the manager with no terminal window |
 
 ## Requirements
 

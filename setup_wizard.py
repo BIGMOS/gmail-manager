@@ -6,21 +6,23 @@ Run this once to configure Gmail Manager on a new machine.
     python setup_wizard.py
 
 It will:
-  1. Install required Python packages
+  1. Install required Python packages automatically
   2. Walk you through creating Google API credentials
   3. Ask how you want your email managed
   4. Save your settings to config.json
   5. Connect to Gmail and verify everything works
+  6. Optionally register Gmail Manager to start automatically at login
 
-After setup is complete, run the manager with:
-
-    python gmail_manager.py
+After setup, the manager starts itself. You never need to run it manually.
 """
 
 import sys
 import os
 import json
+import shutil
 import subprocess
+import webbrowser
+from pathlib import Path
 
 # ── UTF-8 so special characters display correctly on all terminals ────────────
 if hasattr(sys.stdout, "reconfigure"):
@@ -28,30 +30,31 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-CONFIG_FILE = "config.json"
-CREDENTIALS_FILE = "credentials.json"
-TOKEN_FILE = "token.json"
+BASE_DIR         = Path(__file__).parent.resolve()
+CONFIG_FILE      = BASE_DIR / "config.json"
+CREDENTIALS_FILE = BASE_DIR / "credentials.json"
+TOKEN_FILE       = BASE_DIR / "token.json"
+SCOPES           = ["https://mail.google.com/"]
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# ── Display helpers ───────────────────────────────────────────────────────────
 
 def title(text):
-    width = 62
     print()
-    print("=" * width)
+    print("=" * 62)
     print(f"  {text}")
-    print("=" * width)
+    print("=" * 62)
 
 def step(number, text):
     print(f"\n  STEP {number}  {text}")
     print("  " + "-" * 56)
 
-def info(text):
+def info(text=""):
     print(f"  {text}")
 
 def warn(text):
-    print(f"\n  !! {text}")
+    print(f"\n  !!  {text}")
 
-def success(text):
+def ok(text):
     print(f"\n  OK  {text}")
 
 def ask_yes_no(question, default=True):
@@ -67,11 +70,10 @@ def ask_yes_no(question, default=True):
         print("  Please type y or n.")
 
 def ask_choice(question, choices, default_index=0):
-    """Present a numbered menu and return the chosen value."""
     print(f"\n  {question}")
-    for i, (label, _value) in enumerate(choices):
-        marker = " (default)" if i == default_index else ""
-        print(f"    {i + 1}) {label}{marker}")
+    for i, (label, _val) in enumerate(choices):
+        marker = "  <-- default" if i == default_index else ""
+        print(f"    {i + 1})  {label}{marker}")
     while True:
         raw = input(f"\n  Enter a number [1-{len(choices)}]: ").strip()
         if raw == "":
@@ -92,165 +94,164 @@ def ask_int(question, default, min_val=0, max_val=9999):
 def pause(prompt="  Press Enter to continue..."):
     input(prompt)
 
-# ── Step functions ────────────────────────────────────────────────────────────
+# ── Steps ─────────────────────────────────────────────────────────────────────
 
 def check_python_version():
     step(1, "Checking Python version")
     major, minor = sys.version_info[:2]
     info(f"Python {major}.{minor} detected.")
     if major < 3 or (major == 3 and minor < 8):
-        warn("Python 3.8 or newer is required.")
-        warn(f"You are running Python {major}.{minor}.")
-        warn("Please download Python from https://python.org and re-run this setup.")
+        warn(f"Python 3.8 or newer is required. You have {major}.{minor}.")
+        warn("Download Python from https://python.org then re-run setup.")
         sys.exit(1)
-    success("Python version is compatible.")
+    ok("Python version is compatible.")
 
 
 def install_dependencies():
     step(2, "Installing required packages")
-    info("This installs the Google API libraries needed to connect to Gmail.")
-    info("")
+    info("Installing Google API libraries...")
 
-    req_file = os.path.join(os.path.dirname(__file__), "requirements.txt")
-    if not os.path.exists(req_file):
-        # Fallback: install the packages directly
-        packages = [
-            "google-auth",
-            "google-auth-oauthlib",
-            "google-auth-httplib2",
-            "google-api-python-client",
-        ]
-    else:
-        packages = None
+    req_file = BASE_DIR / "requirements.txt"
+    cmd = (
+        [sys.executable, "-m", "pip", "install", "-r", str(req_file)]
+        if req_file.exists()
+        else [sys.executable, "-m", "pip", "install",
+              "google-auth", "google-auth-oauthlib",
+              "google-auth-httplib2", "google-api-python-client"]
+    )
 
     try:
-        if packages:
-            cmd = [sys.executable, "-m", "pip", "install"] + packages
-        else:
-            cmd = [sys.executable, "-m", "pip", "install", "-r", req_file]
-
-        info("Running: " + " ".join(cmd[3:]))
         result = subprocess.run(cmd, capture_output=True, text=True)
-
         if result.returncode != 0:
-            warn("pip reported an error:")
-            print(result.stderr[-1000:])
-            warn("You may need to install packages manually:")
-            warn("  pip install google-auth google-auth-oauthlib google-auth-httplib2 google-api-python-client")
+            warn("pip reported an error:\n" + result.stderr[-800:])
             if not ask_yes_no("Continue setup anyway?", default=False):
                 sys.exit(1)
         else:
-            success("Packages installed successfully.")
+            ok("Packages installed.")
     except Exception as e:
-        warn(f"Could not run pip automatically: {e}")
-        warn("Please run this command manually, then re-run setup:")
-        warn("  pip install -r requirements.txt")
+        warn(f"Could not run pip: {e}")
+        warn("Run manually:  pip install -r requirements.txt")
         sys.exit(1)
 
 
-def setup_google_credentials():
-    step(3, "Setting up Google API credentials")
+def _find_credentials_in_downloads() -> Path | None:
+    """Look for a Google OAuth JSON file in the user's Downloads folder."""
+    downloads = Path.home() / "Downloads"
+    if not downloads.exists():
+        return None
+    candidates = []
+    for f in downloads.glob("*.json"):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8", errors="ignore"))
+            if "installed" in data or "web" in data:
+                candidates.append(f)
+        except Exception:
+            pass
+    return candidates[0] if len(candidates) == 1 else None
 
-    if os.path.exists(CREDENTIALS_FILE):
-        info(f"Found existing {CREDENTIALS_FILE}.")
+
+def setup_google_credentials():
+    step(3, "Google API credentials")
+
+    if CREDENTIALS_FILE.exists():
+        info(f"Found existing credentials.json.")
         if ask_yes_no("Use the existing credentials file?", default=True):
-            success(f"{CREDENTIALS_FILE} will be used.")
+            ok("credentials.json will be used.")
             return
 
     info("Gmail Manager needs permission to access your Gmail account.")
-    info("This is done through Google's own login page — your password")
-    info("is never seen or stored by this program.")
-    info("")
-    info("You need to create a free Google Cloud project to get credentials.")
-    info("Follow these steps (takes about 5 minutes):")
-    info("")
-    info("  1. Open this link in your browser:")
-    info("       https://console.cloud.google.com/")
-    info("")
-    info("  2. Sign in with the Google account you want to manage.")
-    info("")
-    info("  3. Click 'Select a project' at the top, then 'NEW PROJECT'.")
-    info("     Name it anything, e.g. 'Gmail Manager'. Click 'Create'.")
-    info("")
-    info("  4. In the search bar at the top, search for 'Gmail API'.")
-    info("     Click it, then click 'ENABLE'.")
-    info("")
-    info("  5. In the left menu go to: APIs & Services > OAuth consent screen")
-    info("     - Choose 'External', click CREATE")
-    info("     - Fill in 'App name' (e.g. Gmail Manager) and your email")
-    info("     - Click SAVE AND CONTINUE through the remaining screens")
-    info("")
-    info("  6. In the left menu go to: APIs & Services > Credentials")
-    info("     - Click '+ CREATE CREDENTIALS' > 'OAuth client ID'")
+    info("This uses Google's own login page — your password is never")
+    info("seen or stored by this program.")
+    info()
+    info("You need a free Google Cloud project. The steps below take")
+    info("about 5 minutes and only need to be done once.")
+    info()
+
+    # Auto-open Google Cloud Console
+    if ask_yes_no("Open Google Cloud Console in your browser now?", default=True):
+        webbrowser.open("https://console.cloud.google.com/")
+
+    info()
+    info("  Follow these steps in the browser:")
+    info()
+    info("  1. Sign in with the Google account you want to manage.")
+    info()
+    info("  2. Click 'Select a project' at the top > NEW PROJECT.")
+    info("     Name it anything (e.g. Gmail Manager). Click Create.")
+    info()
+    info("  3. In the top search bar, search for 'Gmail API'.")
+    info("     Click it, then click ENABLE.")
+    info()
+    info("  4. Left menu: APIs & Services > OAuth consent screen")
+    info("     - Choose External > CREATE")
+    info("     - App name: Gmail Manager   (your email in the field below)")
+    info("     - Click SAVE AND CONTINUE through all screens")
+    info()
+    info("  5. Left menu: APIs & Services > Credentials")
+    info("     - Click + CREATE CREDENTIALS > OAuth client ID")
     info("     - Application type: Desktop app")
-    info("     - Name it anything, click CREATE")
-    info("     - Click 'DOWNLOAD JSON' and save the file")
-    info("")
-    info("  7. Rename the downloaded file to:  credentials.json")
-    info(f"     Move it into this folder:  {os.path.abspath('.')}")
-    info("")
+    info("     - Click CREATE, then DOWNLOAD JSON")
+    info()
+    info(f"  6. Move the downloaded file into this folder:")
+    info(f"       {BASE_DIR}")
+    info( "     Rename it to:  credentials.json")
+    info()
 
     while True:
-        pause("  Press Enter once you have placed credentials.json in this folder...")
-        if os.path.exists(CREDENTIALS_FILE):
-            success(f"{CREDENTIALS_FILE} found!")
-            break
-        warn(f"{CREDENTIALS_FILE} not found in {os.path.abspath('.')}.")
-        info("Please check you renamed it correctly and placed it in the right folder.")
+        pause("  Press Enter once credentials.json is in this folder...")
+
+        # First check the target folder
+        if CREDENTIALS_FILE.exists():
+            ok("credentials.json found!")
+            return
+
+        # Auto-scan Downloads as a convenience
+        found = _find_credentials_in_downloads()
+        if found:
+            info(f"Found a credentials file in Downloads: {found.name}")
+            if ask_yes_no("Copy it here automatically?", default=True):
+                shutil.copy(found, CREDENTIALS_FILE)
+                ok("credentials.json copied.")
+                return
+
+        warn(f"credentials.json not found in {BASE_DIR}")
+        info("Check the filename and folder, then try again.")
 
 
 def configure_settings():
     step(4, "Configure your preferences")
-    info("Answer the questions below. Press Enter to accept the default.")
+    info("Press Enter to accept the default for each question.")
     cfg = {}
 
-    # ── Spam / promotional email handling ────────────────────────────────────
-    print()
+    # ── Spam / promotions ─────────────────────────────────────────────────────
+    info()
     info("--- Spam & Promotional Emails ---")
 
-    delete_spam = ask_yes_no(
-        "Automatically remove spam emails?", default=True
-    )
-    delete_promotions = ask_yes_no(
-        "Automatically remove promotional/marketing emails?", default=True
-    )
-    delete_forums = ask_yes_no(
-        "Automatically remove forum digest emails?", default=False
-    )
-
     categories = []
-    if delete_spam:
+    if ask_yes_no("Automatically remove spam emails?", default=True):
         categories.append("in:spam")
-    if delete_promotions:
+    if ask_yes_no("Automatically remove promotional/marketing emails?", default=True):
         categories.append("category:promotions")
-    if delete_forums:
+    if ask_yes_no("Automatically remove forum digest emails?", default=False):
         categories.append("category:forums")
+
     cfg["auto_delete_categories"] = categories
 
     if categories:
-        trash_mode = ask_yes_no(
-            "Send removed emails to Trash first? (safer — recoverable for 30 days)\n"
-            "  Answer No to permanently delete immediately (cannot be undone)",
+        cfg["trash_instead_of_delete"] = ask_yes_no(
+            "Send removed emails to Trash first?\n"
+            "  (Yes = recoverable for 30 days | No = permanently deleted immediately)",
             default=True,
         )
-        cfg["trash_instead_of_delete"] = trash_mode
-
-        if trash_mode:
-            empty = ask_yes_no(
-                "Automatically empty the Trash of old emails? (PERMANENT, cannot undo)",
+        if cfg["trash_instead_of_delete"]:
+            cfg["empty_trash"] = ask_yes_no(
+                "Automatically empty the Trash periodically? (PERMANENT — cannot undo)",
                 default=True,
             )
-            cfg["empty_trash"] = empty
-            if empty:
-                days = ask_int(
-                    "Only empty emails older than how many days?",
-                    default=7,
-                    min_val=0,
-                    max_val=365,
-                )
-                cfg["empty_trash_older_than_days"] = days
-            else:
-                cfg["empty_trash_older_than_days"] = 7
+            cfg["empty_trash_older_than_days"] = (
+                ask_int("Only empty emails older than how many days?", default=7, min_val=0, max_val=365)
+                if cfg["empty_trash"] else 7
+            )
         else:
             cfg["empty_trash"] = False
             cfg["empty_trash_older_than_days"] = 7
@@ -260,18 +261,17 @@ def configure_settings():
         cfg["empty_trash_older_than_days"] = 7
 
     # ── Folder sorting ────────────────────────────────────────────────────────
-    print()
+    info()
     info("--- Folder Sorting ---")
-    info("Gmail Manager can automatically file your inbox emails into")
-    info("folders (Gmail labels) so your inbox stays organized.")
+    info("Gmail Manager can file inbox emails into label-folders")
+    info("automatically so your inbox stays organized.")
 
-    folder_sort = ask_yes_no(
-        "Automatically sort inbox emails into folders?", default=True
+    cfg["enable_folder_sort"] = ask_yes_no(
+        "Sort inbox emails into folders automatically?", default=True
     )
-    cfg["enable_folder_sort"] = folder_sort
 
-    if folder_sort:
-        folder_by = ask_choice(
+    if cfg["enable_folder_sort"]:
+        cfg["folder_by"] = ask_choice(
             "Create one folder per ...",
             [
                 ("Sender's domain  (e.g. amazon.com, linkedin.com)", "sender_domain"),
@@ -281,14 +281,11 @@ def configure_settings():
             ],
             default_index=0,
         )
-        cfg["folder_by"] = folder_by
-
-        archive = ask_yes_no(
+        cfg["folder_archive"] = ask_yes_no(
             "Remove emails from Inbox after filing into a folder?\n"
             "  (They still exist — just in the folder, not the inbox)",
             default=True,
         )
-        cfg["folder_archive"] = archive
     else:
         cfg["folder_by"] = "sender_domain"
         cfg["folder_archive"] = True
@@ -297,92 +294,112 @@ def configure_settings():
     cfg["folder_prefix"] = ""
 
     # ── Check interval ────────────────────────────────────────────────────────
-    print()
-    info("--- How often to check for new emails ---")
-    interval = ask_choice(
-        "Check Gmail every ...",
+    info()
+    info("--- Check Frequency ---")
+    cfg["check_interval"] = ask_choice(
+        "How often should Gmail Manager check for new emails?",
         [
-            ("1 minute", 60),
-            ("5 minutes", 300),
-            ("15 minutes", 900),
-            ("30 minutes", 1800),
+            ("Every 1 minute", 60),
+            ("Every 5 minutes", 300),
+            ("Every 15 minutes", 900),
+            ("Every 30 minutes", 1800),
         ],
         default_index=0,
     )
-    cfg["check_interval"] = interval
 
-    cfg["blocked_senders"] = []
+    cfg["blocked_senders"]  = []
     cfg["blocked_keywords"] = []
-
     return cfg
 
 
 def save_config(cfg):
-    step(5, "Saving your settings")
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    success(f"Settings saved to {CONFIG_FILE}")
-    info("You can edit this file at any time to change your preferences.")
+    step(5, "Saving settings")
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    ok(f"Settings saved to config.json")
+    info("Edit config.json at any time to change preferences.")
 
 
 def authorize_gmail():
     step(6, "Connecting to Gmail")
-    info("A browser window will open for you to sign in to Google.")
-    info("This only happens once — your login is saved locally to token.json.")
-    info("")
+    info("A browser window will open for you to sign in.")
+    info("This only happens once — the login is saved to token.json.")
+    info()
     pause("  Press Enter to open the browser...")
 
-    # Delete stale token if present
-    if os.path.exists(TOKEN_FILE):
-        os.remove(TOKEN_FILE)
+    TOKEN_FILE.unlink(missing_ok=True)
 
     try:
         from google_auth_oauthlib.flow import InstalledAppFlow
         from googleapiclient.discovery import build
 
-        SCOPES = ["https://mail.google.com/"]
-        flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
+        flow = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS_FILE), SCOPES)
         creds = flow.run_local_server(port=0)
-
-        with open(TOKEN_FILE, "w") as f:
-            f.write(creds.to_json())
+        TOKEN_FILE.write_text(creds.to_json())
 
         service = build("gmail", "v1", credentials=creds)
         profile = service.users().getProfile(userId="me").execute()
-        email = profile.get("emailAddress", "your account")
-        success(f"Connected to Gmail as:  {email}")
+        ok(f"Connected to Gmail as:  {profile.get('emailAddress', 'your account')}")
         return True
-
     except FileNotFoundError:
         warn("credentials.json not found. Please re-run setup.")
         return False
     except Exception as e:
         warn(f"Could not connect to Gmail: {e}")
-        warn("Check that credentials.json is valid and try again.")
         return False
 
 
-def print_final_instructions():
-    title("Setup Complete!")
-    info("Everything is configured. To start Gmail Manager, run:")
-    info("")
-    info("    python gmail_manager.py")
-    info("")
-    info("To change your settings at any time, either:")
-    info("  - Edit config.json directly, or")
-    info("  - Re-run this setup:  python setup_wizard.py")
-    info("")
-    info("Log file:  gmail_manager.log")
-    info("")
+def setup_autostart():
+    """Register gmail_manager.py as a Windows startup task via Task Scheduler."""
+    step(7, "Auto-start at login (optional)")
+    info("Gmail Manager can start automatically every time you log in")
+    info("to Windows — no need to run it manually.")
+    info()
+
+    if not ask_yes_no("Start Gmail Manager automatically when you log in?", default=True):
+        info("Skipped. Run manually with:  python gmail_manager.py")
+        return
+
+    script = BASE_DIR / "gmail_manager.py"
+    python  = sys.executable
+    task_name = "GmailManager"
+
+    # Build a VBScript launcher that runs Python hidden (no terminal window)
+    vbs_path = BASE_DIR / "start_hidden.vbs"
+    vbs_path.write_text(
+        f'CreateObject("WScript.Shell").Run """"{python}"""" """"{script}"""", 0, False\n',
+        encoding="utf-8",
+    )
+
+    cmd = [
+        "schtasks", "/Create", "/F",
+        "/TN", task_name,
+        "/TR", f'wscript.exe "{vbs_path}"',
+        "/SC", "ONLOGON",
+        "/RL", "HIGHEST",
+    ]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            ok(f"Registered as Windows startup task: {task_name}")
+            info("Gmail Manager will now start automatically at every login.")
+            info("To remove it later, run:  schtasks /Delete /TN GmailManager /F")
+        else:
+            warn("Could not register startup task:")
+            warn(result.stderr.strip() or result.stdout.strip())
+            info("You can start it manually with:  python gmail_manager.py")
+    except Exception as e:
+        warn(f"Startup registration failed: {e}")
+        info("You can start it manually with:  python gmail_manager.py")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main():
+def run_setup():
     title("Gmail Manager — Setup Wizard")
-    info("This wizard will set up Gmail Manager on your computer.")
+    info("This wizard sets up Gmail Manager on your computer.")
     info("It takes about 5-10 minutes the first time.")
-    info("")
+    info()
     pause()
 
     check_python_version()
@@ -393,10 +410,17 @@ def main():
     connected = authorize_gmail()
 
     if connected:
-        print_final_instructions()
+        setup_autostart()
+        title("Setup Complete!")
+        info("Gmail Manager is ready.")
+        info()
+        info("Start it now with:  python gmail_manager.py")
+        info("Log file:           gmail_manager.log")
+        info("Change settings:    edit config.json  or re-run setup_wizard.py")
+        info()
         if ask_yes_no("Start Gmail Manager now?", default=True):
             print()
-            os.execv(sys.executable, [sys.executable, "gmail_manager.py"])
+            os.execv(sys.executable, [sys.executable, str(BASE_DIR / "gmail_manager.py")])
     else:
         warn("Setup finished but Gmail connection failed.")
         warn("Fix the issue above, then run:  python gmail_manager.py")
@@ -404,6 +428,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        run_setup()
     except KeyboardInterrupt:
         print("\n\n  Setup cancelled.")
